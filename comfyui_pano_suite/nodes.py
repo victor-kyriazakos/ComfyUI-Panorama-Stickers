@@ -1983,11 +1983,162 @@ class PanoramaSeamPrepNode(io.ComfyNode):
         return io.NodeOutput(prepared, mask, mask_blurred)
 
 
+# ---------------------------------------------------------------------------
+# Panorama Circular / X-Repeat nodes
+# ---------------------------------------------------------------------------
+# Goal: make a 2D diffusion denoise wrap-aware on the X axis (longitude) so
+# the L/R seam of the equirectangular panorama never exists. Two
+# complementary techniques are exposed:
+#
+#   1. PanoramaMakeCircular — patches every Conv2d in the loaded UNet /
+#      diffusion model so its X-axis padding is `circular`. Costs nothing
+#      at runtime, partial effect on transformer-heavy models (FLUX) where
+#      Conv2d only appears in the patch embedder.
+#
+#   2. PanoramaLatentExpandX (pre) + PanoramaLatentCropX (post) — sandwich
+#      KSampler with a cyclic horizontal extension of the latent: the
+#      sampler runs on a latent that is e.g. 1.5× wider, with both X edges
+#      filled by the opposite side's content. After sampling, crop the
+#      middle back to the original width. Every step the model sees real
+#      wrap-around context.
+#
+# Either alone is a partial fix; together they make panorama generation
+# structurally seamless at the cost of a single workflow re-wire.
+
+
+class PanoramaMakeCircular:
+    """Patch all Conv2d in the model so X-axis padding wraps (circular)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"model": ("MODEL",)}}
+
+    RETURN_TYPES = ("MODEL",)
+    RETURN_NAMES = ("model",)
+    FUNCTION = "patch"
+    CATEGORY = "Panorama Suite"
+    DESCRIPTION = (
+        "Walk the wrapped diffusion model and override every Conv2d's "
+        "forward so X-axis padding is `circular` while Y-axis remains "
+        "zero-padded. Best-effort on transformer-heavy models (FLUX) — "
+        "use together with PanoramaLatentExpandX / PanoramaLatentCropX "
+        "for full coverage."
+    )
+
+    @staticmethod
+    def _xcircular_forward(self_conv, x):
+        pad = self_conv.padding
+        if isinstance(pad, (tuple, list)):
+            h_pad, w_pad = pad
+        else:
+            h_pad = w_pad = pad
+        if w_pad > 0:
+            x = F.pad(x, (w_pad, w_pad, 0, 0), mode="circular")
+        if h_pad > 0:
+            x = F.pad(x, (0, 0, h_pad, h_pad), mode="constant", value=0)
+        return F.conv2d(
+            x, self_conv.weight, self_conv.bias, self_conv.stride, 0,
+            self_conv.dilation, self_conv.groups,
+        )
+
+    def patch(self, model):
+        import types as _t
+        m = model.clone()
+        inner = getattr(m, "model", None) or m
+        diff = getattr(inner, "diffusion_model", inner)
+        count = 0
+        for mod in diff.modules():
+            if isinstance(mod, torch.nn.Conv2d):
+                mod._conv_forward = _t.MethodType(self._xcircular_forward, mod)
+                count += 1
+        print(f"PanoramaMakeCircular: patched {count} Conv2d -> X-circular padding")
+        return (m,)
+
+
+class PanoramaLatentExpandX:
+    """Cyclic-pad a latent on its X axis by `pad_ratio` of original width.
+
+    Output latent shape: (B, C, H, W + 2*pad), with pad = round(W * pad_ratio).
+    The padded margins are filled from the opposite side so the diffusion
+    model sees real wrap context. Use before KSampler; pair with
+    PanoramaLatentCropX after KSampler to crop back to original width.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "samples": ("LATENT",),
+                "pad_ratio": ("FLOAT", {"default": 0.25, "min": 0.0,
+                                          "max": 1.0, "step": 0.01}),
+            }
+        }
+
+    RETURN_TYPES = ("LATENT", "INT")
+    RETURN_NAMES = ("samples", "pad_w")
+    FUNCTION = "expand"
+    CATEGORY = "Panorama Suite"
+
+    def expand(self, samples, pad_ratio=0.25):
+        latent = samples["samples"]
+        W = latent.shape[-1]
+        pad = max(0, int(round(W * pad_ratio)))
+        if pad == 0:
+            return ({"samples": latent}, 0)
+        left = latent[..., -pad:]
+        right = latent[..., :pad]
+        expanded = torch.cat([left, latent, right], dim=-1)
+        out = dict(samples)
+        out["samples"] = expanded
+        if isinstance(out.get("noise_mask"), torch.Tensor):
+            m = out["noise_mask"]
+            ml = m[..., -pad:]
+            mr = m[..., :pad]
+            out["noise_mask"] = torch.cat([ml, m, mr], dim=-1)
+        print(f"PanoramaLatentExpandX: W {W} -> {W + 2*pad} (pad={pad})")
+        return (out, pad)
+
+
+class PanoramaLatentCropX:
+    """Crop the center W slice from an X-expanded latent. Pairs with ExpandX."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "samples": ("LATENT",),
+                "pad_w": ("INT", {"default": 64, "min": 0,
+                                    "max": 4096, "step": 1}),
+            }
+        }
+
+    RETURN_TYPES = ("LATENT",)
+    RETURN_NAMES = ("samples",)
+    FUNCTION = "crop"
+    CATEGORY = "Panorama Suite"
+
+    def crop(self, samples, pad_w=64):
+        latent = samples["samples"]
+        if pad_w <= 0:
+            return ({"samples": latent},)
+        cropped = latent[..., pad_w:latent.shape[-1] - pad_w]
+        out = dict(samples)
+        out["samples"] = cropped
+        if isinstance(out.get("noise_mask"), torch.Tensor):
+            m = out["noise_mask"]
+            out["noise_mask"] = m[..., pad_w:m.shape[-1] - pad_w]
+        print(f"PanoramaLatentCropX: cropped {2*pad_w} cols -> W {cropped.shape[-1]}")
+        return (out,)
+
+
 NODE_CLASS_MAPPINGS = {
     "PanoramaStickers": PanoramaStickersNode,
     "PanoramaCutout": PanoramaCutoutNode,
     "PanoramaPreview": PanoramaPreviewNode,
     "PanoramaSeamPrep": PanoramaSeamPrepNode,
+    "PanoramaMakeCircular": PanoramaMakeCircular,
+    "PanoramaLatentExpandX": PanoramaLatentExpandX,
+    "PanoramaLatentCropX": PanoramaLatentCropX,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -1995,4 +2146,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "PanoramaCutout": "Panorama Cutout",
     "PanoramaPreview": "Panorama Preview",
     "PanoramaSeamPrep": "Panorama Seam Prep",
+    "PanoramaMakeCircular": "Panorama Make Circular (X)",
+    "PanoramaLatentExpandX": "Panorama Latent Expand X",
+    "PanoramaLatentCropX": "Panorama Latent Crop X",
 }
